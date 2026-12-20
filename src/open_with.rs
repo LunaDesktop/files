@@ -12,7 +12,8 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use libluna_core::{Point, Rect};
-use libluna_widgets::ScrollView;
+use libluna_i18n::LunaI18n;
+use libluna_widgets::ScrollArea;
 
 /// Wysokość wiersza listy aplikacji (wspólna dla rysowania i trafień).
 pub const ROW_H: f64 = 36.0;
@@ -158,14 +159,39 @@ pub fn is_unknown_mime(mime: &str) -> bool {
     mime.is_empty() || mime == "application/octet-stream"
 }
 
-/// Typ MIME pliku: najpierw `xdg-mime`, potem rozszerzenie.
+/// Typ MIME według GIO (`standard::content-type`).
+///
+/// `xdg-mime query filetype` opiera się na narzędziu `file`/`mimetype`; gdy go
+/// brak, GIO nadal potrafi rozpoznać typ z własnej bazy shared-mime-info.
+///
+/// MIME type reported by GIO. `xdg-mime query filetype` relies on the `file`
+/// or `mimetype` tool; when neither is installed, GIO can still recognise the
+/// type from its own shared-mime-info database.
+fn gio_content_type(path: &Path) -> Option<String> {
+    let file = path.display().to_string();
+    let info = run_capture("gio", &["info", "-a", "standard::content-type", &file])?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("standard::content-type:"))
+        .map(|mime| mime.trim().to_owned())
+        .filter(|mime| !mime.is_empty())
+}
+
+/// Typ MIME pliku: `xdg-mime`, potem GIO, na końcu rozszerzenie.
+///
+/// File MIME type: `xdg-mime`, then GIO, then the extension.
 pub fn file_mime(path: &Path) -> Option<String> {
     let detected = mime_type(path);
-    match detected {
-        Some(mime) if !is_unknown_mime(&mime) => Some(mime),
-        Some(mime) => mime_by_extension(path).map(str::to_owned).or(Some(mime)),
-        None => mime_by_extension(path).map(str::to_owned),
+    if let Some(mime) = detected.as_deref() {
+        if !is_unknown_mime(mime) {
+            return Some(mime.to_owned());
+        }
     }
+    if let Some(mime) = gio_content_type(path) {
+        if !is_unknown_mime(&mime) {
+            return Some(mime);
+        }
+    }
+    mime_by_extension(path).map(str::to_owned).or(detected)
 }
 
 /// Aplikacja domyślna dla typu MIME (`xdg-mime query default`).
@@ -206,6 +232,36 @@ pub fn open_default(path: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("xdg-open: {err}"))
+}
+
+/// Domyślna, uruchamialna aplikacja dla pliku.
+///
+/// Nie korzystamy z `xdg-open`: ono ustala typ przez `xdg-mime`/`file`, a bez
+/// narzędzia `file` gubi typ i ignoruje skojarzenia. Zamiast tego uruchamiamy
+/// wpis `.desktop` bezpośrednio — tak samo jak „Otwórz za pomocą”.
+///
+/// The default, runnable application for a file. `xdg-open` resolves the type
+/// through `xdg-mime`/`file`; without the `file` tool it loses the type and
+/// ignores associations, so we launch the `.desktop` entry directly instead.
+pub fn default_app(path: &Path) -> Option<DesktopApp> {
+    // Typ z GIO/`xdg-mime`, a gdy tam nie ma skojarzenia — także typ po
+    // rozszerzeniu (starsze wpisy `mimeapps.list` mogły używać innego aliasu).
+    //
+    // The detected type, and if it has no association, also the type inferred
+    // from the extension (older `mimeapps.list` entries may use an alias).
+    let mut mimes = Vec::new();
+    if let Some(mime) = file_mime(path).filter(|mime| !is_unknown_mime(mime)) {
+        mimes.push(mime);
+    }
+    if let Some(mime) = mime_by_extension(path) {
+        if !mimes.iter().any(|have| have == mime) {
+            mimes.push(mime.to_owned());
+        }
+    }
+    let id = mimes.iter().find_map(|mime| default_app_id(mime))?;
+    scan_apps()
+        .into_iter()
+        .find(|app| app.desktop_id == id && app.available())
 }
 
 /// Czy plik ma rozpoznany typ i **działającą** domyślną aplikację.
@@ -426,15 +482,20 @@ pub fn order_apps(
 
 /// Aplikacje, którymi można otworzyć plik (w kolejności podpowiedzi).
 pub fn candidates(path: &Path) -> Candidates {
+    let i18n = crate::i18n::from_env();
+    candidates_with_i18n(path, &i18n)
+}
+
+/// Aplikacje, którymi można otworzyć plik, z językiem instancji i18n aplikacji.
+pub fn candidates_with_i18n(path: &Path, i18n: &LunaI18n) -> Candidates {
     let mime = file_mime(path);
     let default_id = mime.as_deref().and_then(default_app_id);
     let mut apps = scan_apps();
-    let lang = libluna_i18n::locale();
     order_apps(
         &mut apps,
         mime.as_deref(),
         default_id.as_deref(),
-        lang.language(),
+        i18n.language_code(),
     );
     Candidates {
         mime,
@@ -652,11 +713,16 @@ fn spawn_in_terminal(argv: &[String], dir: Option<&Path>) -> bool {
 /// terminala, którego nie ma, próbujemy jeszcze `gio launch` i `gtk-launch`
 /// (one same obsługują `Terminal=`, `Path=` i pola plików).
 pub fn launch(app: &DesktopApp, path: &Path) -> Result<(), String> {
-    let locale = libluna_i18n::locale();
+    let i18n = crate::i18n::from_env();
+    launch_with_i18n(app, path, &i18n)
+}
+
+/// Otwiera plik wybraną aplikacją, korzystając z języka instancji i18n aplikacji.
+pub fn launch_with_i18n(app: &DesktopApp, path: &Path, i18n: &LunaI18n) -> Result<(), String> {
     let argv = exec_argv(
         &app.exec,
         path,
-        app.display_name(locale.language()),
+        app.display_name(i18n.language_code()),
         app.icon.as_deref(),
         &app.desktop_path,
     );
@@ -688,7 +754,7 @@ pub fn launch(app: &DesktopApp, path: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    Err(libluna_i18n::tr("Could not start the application"))
+    Err(i18n.tr("Could not start the application").to_owned())
 }
 
 /// Stan otwartego okna „Otwórz za pomocą…” (bez geometrii — ta jest w `ui`).
@@ -700,7 +766,7 @@ pub struct OpenWithDialog {
     pub selected: Option<usize>,
     pub remember: bool,
     pub hovered: Option<usize>,
-    pub scroll: ScrollView,
+    pub scroll: ScrollArea,
     /// Ostatni klik wiersza (do wykrycia podwójnego kliknięcia).
     pub last_click: Option<(usize, Instant)>,
 }
@@ -708,7 +774,13 @@ pub struct OpenWithDialog {
 impl OpenWithDialog {
     /// Buduje okno na podstawie systemu plików i `xdg-mime`.
     pub fn load(path: PathBuf) -> Self {
-        let candidates = candidates(&path);
+        let i18n = crate::i18n::from_env();
+        Self::load_with_i18n(path, &i18n)
+    }
+
+    /// Buduje okno z językami nazw aplikacji z instancji i18n aplikacji.
+    pub fn load_with_i18n(path: PathBuf, i18n: &LunaI18n) -> Self {
+        let candidates = candidates_with_i18n(&path, i18n);
         Self::new(
             path,
             candidates.mime,
@@ -732,7 +804,7 @@ impl OpenWithDialog {
             .iter()
             .position(DesktopApp::available)
             .or_else(|| (!apps.is_empty()).then_some(0));
-        let mut scroll = ScrollView::new();
+        let mut scroll = ScrollArea::new();
         scroll.set_content_height(apps.len() as f64 * ROW_H);
         Self {
             path,

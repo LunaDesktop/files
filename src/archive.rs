@@ -2,8 +2,9 @@
 //!
 //! Świadomie korzystamy z `bsdtar`/`tar`/`zip`/`7z`/`unrar` zamiast wciągać do
 //! aplikacji kilka ciężkich bibliotek: libarchive obsługuje ZIP, TAR (gz/xz/bz2),
-//! 7z i RAR, a tworzenie archiwów robią natywne narzędzia. Dzięki temu menedżer
-//! obsługuje też formaty, których czysto-rustowe biblioteki nie znają (RAR).
+//! 7z i RAR, a tworzenie archiwów robią natywne narzędzia. Gdy któregoś brakuje,
+//! wybieramy dostępny zamiennik (`bsdtar` też **pisze** ZIP i tar.gz/xz/bz2),
+//! więc brak pakietu `zip` nie blokuje pakowania plików.
 
 use std::ffi::OsString;
 use std::io::{self, Read};
@@ -12,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use libluna_i18n::tr;
+use libluna_i18n::LunaI18n;
 
 /// Format archiwum rozpoznawany po nazwie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,18 +113,28 @@ impl Plan {
 
 /// Buduje polecenie pakowania `items` do `dest` (format z rozszerzenia `dest`).
 pub fn compress_plan(items: &[PathBuf], dest: &Path) -> io::Result<Plan> {
+    let i18n = crate::i18n::new("en");
+    compress_plan_with_i18n(items, dest, &i18n)
+}
+
+/// Buduje polecenie pakowania z komunikatami w instancji i18n aplikacji.
+pub fn compress_plan_with_i18n(
+    items: &[PathBuf],
+    dest: &Path,
+    i18n: &LunaI18n,
+) -> io::Result<Plan> {
     let Some(format) = format_of(dest) else {
-        return Err(invalid(tr("Unsupported archive format")));
+        return Err(invalid(i18n.tr("Unsupported archive format")));
     };
     if items.is_empty() {
-        return Err(invalid(tr("Nothing selected")));
+        return Err(invalid(i18n.tr("Nothing selected")));
     }
     let parent = items[0]
         .parent()
-        .ok_or_else(|| invalid(tr("Invalid path")))?
+        .ok_or_else(|| invalid(i18n.tr("Invalid path")))?
         .to_path_buf();
     if items.iter().any(|p| p.parent() != Some(parent.as_path())) {
-        return Err(invalid(tr("Selected items must share one folder")));
+        return Err(invalid(i18n.tr("Selected items must share one folder")));
     }
     // `zip`/`tar`/`7z` zapisują ścieżki względne — podajemy same nazwy, a katalog
     // roboczy ustawiamy na wspólny rodzic. Dzięki temu archiwum nie zawiera
@@ -133,62 +144,125 @@ pub fn compress_plan(items: &[PathBuf], dest: &Path) -> io::Result<Plan> {
         .filter_map(|p| p.file_name().map(|n| n.to_os_string()))
         .collect();
     if names.len() != items.len() {
-        return Err(invalid(tr("Invalid path")));
+        return Err(invalid(i18n.tr("Invalid path")));
     }
     let dest_name = if dest.parent() == Some(parent.as_path()) {
         dest.file_name()
             .map(|n| n.to_os_string())
-            .ok_or_else(|| invalid(tr("Invalid path")))?
+            .ok_or_else(|| invalid(i18n.tr("Invalid path")))?
     } else {
         dest.as_os_str().to_os_string()
     };
 
-    let mut args: Vec<OsString> = Vec::new();
-    let program = match format {
-        Format::Zip => {
-            args.push(OsString::from("-r"));
-            args.push(OsString::from("-y")); // symlinki bez podążania
-            args.push(OsString::from("-q"));
-            args.push(dest_name);
-            args.extend(names);
-            "zip"
-        }
+    let mut plan = match format {
+        Format::Zip => zip_plan(dest_name, &names, i18n)?,
         Format::SevenZ => {
-            args.push(OsString::from("a"));
-            args.push(OsString::from("-bd"));
-            args.push(OsString::from("-y"));
-            args.push(dest_name);
-            args.push(OsString::from("--"));
+            if !on_path("7z") {
+                return Err(missing_tool("7z", i18n));
+            }
+            let mut args = vec![
+                OsString::from("a"),
+                OsString::from("-t7z"),
+                OsString::from("-bd"),
+                OsString::from("-y"),
+                dest_name,
+                OsString::from("--"),
+            ];
             args.extend(names);
-            "7z"
+            Plan::new("7z", args)
         }
         Format::Tar | Format::TarGz | Format::TarXz | Format::TarBz2 => {
-            let flag = match format {
-                Format::Tar => "-cf",
-                Format::TarGz => "-czf",
-                Format::TarXz => "-cJf",
-                Format::TarBz2 => "-cjf",
-                _ => unreachable!(),
-            };
-            args.push(OsString::from(flag));
-            args.push(dest_name);
-            args.push(OsString::from("--"));
-            args.extend(names);
-            "tar"
+            if on_path("tar") {
+                let flag = match format {
+                    Format::Tar => "-cf",
+                    Format::TarGz => "-czf",
+                    Format::TarXz => "-cJf",
+                    Format::TarBz2 => "-cjf",
+                    _ => unreachable!(),
+                };
+                let mut args = vec![OsString::from(flag), dest_name, OsString::from("--")];
+                args.extend(names);
+                Plan::new("tar", args)
+            } else if on_path("bsdtar") {
+                // `-a` dobiera format i kompresję z rozszerzenia (`x.tar.xz` → xz).
+                let mut args = vec![
+                    OsString::from("-a"),
+                    OsString::from("-cf"),
+                    dest_name,
+                    OsString::from("--"),
+                ];
+                args.extend(names);
+                Plan::new("bsdtar", args)
+            } else {
+                return Err(missing_tool("tar / bsdtar", i18n));
+            }
         }
         // RAR tworzymy tylko przez własnościowe `rar`; nasze archiwa tworzymy
         // w formatach otwartych — RAR obsługujemy wyłącznie do wypakowania.
-        Format::Rar => return Err(invalid(tr("Unsupported archive format"))),
+        Format::Rar => return Err(invalid(i18n.tr("Unsupported archive format"))),
     };
-    let mut plan = Plan::new(program, args);
     plan.cwd = Some(parent);
     Ok(plan)
 }
 
+/// Buduje polecenie pakowania ZIP dostępnym narzędziem.
+///
+/// Kolejność: `zip` (natywne, `-y` zachowuje symlinki) → `bsdtar` (libarchive
+/// pisze ZIP, a `-a` wybiera format z rozszerzenia) → `7z` (p7zip). Dzięki temu
+/// brak pakietu `zip` w systemie nie blokuje tworzenia archiwów.
+fn zip_plan(dest: OsString, names: &[OsString], i18n: &LunaI18n) -> io::Result<Plan> {
+    if on_path("zip") {
+        let mut args = vec![
+            OsString::from("-r"),
+            OsString::from("-y"), // symlinki bez podążania
+            OsString::from("-q"),
+            dest,
+        ];
+        args.extend_from_slice(names);
+        return Ok(Plan::new("zip", args));
+    }
+    if on_path("bsdtar") {
+        let mut args = vec![
+            OsString::from("-a"),
+            OsString::from("-cf"),
+            dest,
+            OsString::from("--"),
+        ];
+        args.extend_from_slice(names);
+        return Ok(Plan::new("bsdtar", args));
+    }
+    if on_path("7z") {
+        let mut args = vec![
+            OsString::from("a"),
+            OsString::from("-tzip"),
+            OsString::from("-bd"),
+            OsString::from("-y"),
+            dest,
+            OsString::from("--"),
+        ];
+        args.extend_from_slice(names);
+        return Ok(Plan::new("7z", args));
+    }
+    Err(missing_tool("zip / bsdtar / 7z", i18n))
+}
+
+fn missing_tool(tools: &str, i18n: &LunaI18n) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{}: {tools}", i18n.tr("Archive tool not found")),
+    )
+}
+
 /// Buduje polecenie wypakowania `archive` do katalogu `dest`.
 pub fn extract_plan(archive: &Path, dest: &Path) -> io::Result<Plan> {
+    let i18n = crate::i18n::new("en");
+    extract_plan_with_i18n(archive, dest, &i18n)
+}
+
+/// Buduje polecenie wypakowania z komunikatami w instancji i18n aplikacji.
+pub fn extract_plan_with_i18n(archive: &Path, dest: &Path, i18n: &LunaI18n) -> io::Result<Plan> {
     let Some(format) = format_of(archive) else {
-        return Err(invalid(tr("Unsupported archive format")));
+        return Err(invalid(i18n.tr("Unsupported archive format")));
     };
     let mut plan = if on_path("bsdtar") {
         // libarchive: ZIP, TAR (gz/xz/bz2), 7z, RAR — jedna ścieżka dla wszystkiego.
@@ -250,15 +324,159 @@ pub fn extract_plan(archive: &Path, dest: &Path) -> io::Result<Plan> {
 
 /// Pakuje `items` do `dest`. Blokuje wątek operacji; `cancel` zatrzymuje proces.
 pub fn compress(items: &[PathBuf], dest: &Path, cancel: &AtomicBool) -> io::Result<()> {
-    let plan = compress_plan(items, dest)?;
-    run(&plan, cancel)
+    let i18n = crate::i18n::new("en");
+    compress_with_i18n(items, dest, cancel, &i18n)
+}
+
+/// Pakuje `items` do `dest` z komunikatami w instancji i18n aplikacji.
+pub fn compress_with_i18n(
+    items: &[PathBuf],
+    dest: &Path,
+    cancel: &AtomicBool,
+    i18n: &LunaI18n,
+) -> io::Result<()> {
+    let plan = compress_plan_with_i18n(items, dest, i18n)?;
+    run(&plan, cancel, i18n)
 }
 
 /// Wypakowuje `archive` do `dest` (katalog tworzony, jeśli nie istnieje).
 pub fn extract(archive: &Path, dest: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    let i18n = crate::i18n::new("en");
+    extract_with_i18n(archive, dest, cancel, &i18n)
+}
+
+/// Wypakowuje `archive` do `dest` z komunikatami w instancji i18n aplikacji.
+pub fn extract_with_i18n(
+    archive: &Path,
+    dest: &Path,
+    cancel: &AtomicBool,
+    i18n: &LunaI18n,
+) -> io::Result<()> {
+    validate_archive_with_i18n(archive, i18n)?;
     std::fs::create_dir_all(dest)?;
-    let plan = extract_plan(archive, dest)?;
-    run(&plan, cancel)
+    let plan = extract_plan_with_i18n(archive, dest, i18n)?;
+    run(&plan, cancel, i18n)
+}
+
+/// Sprawdza wpisy archiwum przed rozpakowaniem.
+///
+/// Wymaga `bsdtar` (libarchive), bo lista verbose daje typ wpisu, nazwę i cel
+/// dowiązania. Odrzucamy ścieżki absolutne, `..`, urządzenia/FIFO, dowiązania
+/// poza drzewem oraz wpisy zagnieżdżone pod dowiązaniem (klasyczny escape).
+fn validate_archive_with_i18n(archive: &Path, i18n: &LunaI18n) -> io::Result<()> {
+    if !on_path("bsdtar") {
+        return Err(invalid(
+            i18n.tr("Safe archive extraction requires bsdtar (libarchive)"),
+        ));
+    }
+    let output = Command::new("bsdtar")
+        .arg("-tvf")
+        .arg(archive)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            i18n.tr("Cannot list archive entries").to_owned(),
+        ));
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let mut symlinks: Vec<String> = Vec::new();
+    for line in listing.lines() {
+        let Some((kind, rest)) = split_verbose_entry(line) else {
+            return Err(invalid(i18n.tr("Unrecognized archive entry")));
+        };
+        let (name, link) = match rest.rsplit_once(" -> ") {
+            Some((name, target)) => (name.trim(), Some(target.trim())),
+            None => (rest.trim(), None),
+        };
+        if !safe_entry_name(name) {
+            return Err(invalid(i18n.tr("Archive entry escapes the destination")));
+        }
+        let normalized = name.replace('\\', "/");
+        if symlinks
+            .iter()
+            .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix}/")))
+        {
+            return Err(invalid(i18n.tr("Archive entry is nested under a symlink")));
+        }
+        match kind {
+            'l' | 'h' => {
+                let Some(target) = link else {
+                    return Err(invalid(i18n.tr("Archive link has no target")));
+                };
+                if !safe_entry_name(target) {
+                    return Err(invalid(i18n.tr("Archive link escapes the destination")));
+                }
+                let resolved = if kind == 'h' {
+                    normalize_relative(Path::new(target))
+                } else {
+                    let parent = Path::new(&normalized)
+                        .parent()
+                        .unwrap_or_else(|| Path::new(""));
+                    normalize_relative(&parent.join(target))
+                };
+                if resolved.is_none() {
+                    return Err(invalid(i18n.tr("Archive link escapes the destination")));
+                }
+                if kind == 'l' {
+                    symlinks.push(normalized);
+                }
+            }
+            'b' | 'c' | 'p' | 's' => {
+                return Err(invalid(i18n.tr("Archive contains a special file")));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Pierwszy znak typu i resztę linii `bsdtar -tvf` (bez 8 pól metadanych).
+fn split_verbose_entry(line: &str) -> Option<(char, &str)> {
+    let kind = line.chars().next()?;
+    let mut index = 0;
+    let bytes = line.as_bytes();
+    let mut fields = 0;
+    while fields < 8 {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        fields += 1;
+    }
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    (index < bytes.len()).then_some((kind, &line[index..]))
+}
+
+fn safe_entry_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') {
+        return false;
+    }
+    let normalized = name.replace('\\', "/");
+    !normalized.starts_with('/') && !normalized.split('/').any(|component| component == "..")
+}
+
+fn normalize_relative(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => return None,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    Some(out)
 }
 
 /// Wolna nazwa w `dir`: `base.zip`, `base (2).zip`, …
@@ -277,7 +495,7 @@ pub fn unique_path(dir: &Path, base: &str, extension: &str) -> PathBuf {
     unreachable!()
 }
 
-fn run(plan: &Plan, cancel: &AtomicBool) -> io::Result<()> {
+fn run(plan: &Plan, cancel: &AtomicBool, i18n: &LunaI18n) -> io::Result<()> {
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args)
         .stdin(Stdio::null())
@@ -289,14 +507,17 @@ fn run(plan: &Plan, cancel: &AtomicBool) -> io::Result<()> {
     let mut child = cmd.spawn().map_err(|e| {
         io::Error::new(
             e.kind(),
-            format!("{}: {}", tr("Archive tool not found"), plan.program),
+            format!("{}: {}", i18n.tr("Archive tool not found"), plan.program),
         )
     })?;
     loop {
         if cancel.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Cancelled")));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                i18n.tr("Cancelled").to_owned(),
+            ));
         }
         match child.try_wait()? {
             Some(status) => {
@@ -351,7 +572,8 @@ mod tests {
 
     #[test]
     fn zip_roundtrip_with_real_tool() {
-        if !on_path("zip") || !on_path("bsdtar") {
+        // Rozpakowanie zawsze wymaga `bsdtar` (bezpieczna walidacja wpisów).
+        if !on_path("bsdtar") {
             return; // środowisko bez narzędzi — reszta testów pokrywa plany
         }
         let dir = temp_dir("zip-roundtrip");
@@ -370,7 +592,7 @@ mod tests {
 
     #[test]
     fn tar_gz_roundtrip_with_real_tool() {
-        if !on_path("tar") || !on_path("bsdtar") {
+        if !on_path("bsdtar") {
             return;
         }
         let dir = temp_dir("tar-roundtrip");
@@ -407,9 +629,16 @@ mod tests {
 
     #[test]
     fn zip_plan_uses_relative_names_and_parent_cwd() {
+        if !on_path("zip") && !on_path("bsdtar") && !on_path("7z") {
+            return;
+        }
         let items = vec![p("/home/u/dir/a.txt"), p("/home/u/dir/b")];
         let plan = compress_plan(&items, &p("/home/u/dir/pack.zip")).unwrap();
-        assert_eq!(plan.program, "zip");
+        assert!(
+            matches!(plan.program.as_str(), "zip" | "bsdtar" | "7z"),
+            "nieoczekiwane narzędzie: {}",
+            plan.program
+        );
         assert_eq!(plan.cwd.as_deref(), Some(Path::new("/home/u/dir")));
         let args: Vec<String> = plan
             .args
@@ -424,10 +653,35 @@ mod tests {
 
     #[test]
     fn tar_plan_picks_compression_flag() {
+        if !on_path("tar") && !on_path("bsdtar") {
+            return;
+        }
         let items = vec![p("/tmp/x")];
         let plan = compress_plan(&items, &p("/tmp/x.tar.xz")).unwrap();
-        assert_eq!(plan.program, "tar");
-        assert!(plan.args[0].to_string_lossy().contains("J"));
+        if on_path("tar") {
+            assert_eq!(plan.program, "tar");
+            assert!(plan.args[0].to_string_lossy().contains("J"));
+        } else {
+            assert_eq!(plan.program, "bsdtar");
+            assert!(plan.args.iter().any(|a| a.to_string_lossy() == "-a"));
+        }
+    }
+
+    #[test]
+    fn zip_plan_prefers_available_tool() {
+        if !on_path("zip") && !on_path("bsdtar") && !on_path("7z") {
+            return;
+        }
+        let items = vec![p("/tmp/dir/a")];
+        let plan = compress_plan(&items, &p("/tmp/dir/x.zip")).unwrap();
+        let expected = if on_path("zip") {
+            "zip"
+        } else if on_path("bsdtar") {
+            "bsdtar"
+        } else {
+            "7z"
+        };
+        assert_eq!(plan.program, expected);
     }
 
     #[test]
@@ -456,6 +710,73 @@ mod tests {
         std::fs::write(dir.join("Paczka.zip"), b"x").unwrap();
         let next = unique_path(&dir, "Paczka", "zip");
         assert_eq!(next.file_name().unwrap(), "Paczka (2).zip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn python_tar(path: &Path, script: &str) -> bool {
+        let Ok(status) = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        else {
+            return false;
+        };
+        status.success()
+    }
+
+    #[test]
+    fn rejects_parent_traversal_before_extracting() {
+        if !on_path("bsdtar") {
+            return;
+        }
+        let dir = temp_dir("evil-traversal");
+        let archive = dir.join("evil.tar");
+        let script = r#"
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], 'w') as t:
+    info = tarfile.TarInfo('../escaped')
+    data = b'pwn'
+    info.size = len(data)
+    t.addfile(info, io.BytesIO(data))
+"#;
+        if !python_tar(&archive, script) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let out = dir.join("out");
+        let cancel = AtomicBool::new(false);
+        assert!(extract(&archive, &out, &cancel).is_err());
+        assert!(!dir.join("escaped").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_symlink_escape_before_extracting() {
+        if !on_path("bsdtar") {
+            return;
+        }
+        let dir = temp_dir("evil-symlink");
+        let archive = dir.join("evil.tar");
+        let script = r#"
+import sys, tarfile
+with tarfile.open(sys.argv[1], 'w') as t:
+    info = tarfile.TarInfo('link')
+    info.type = tarfile.SYMTYPE
+    info.linkname = '/etc/passwd'
+    t.addfile(info)
+"#;
+        if !python_tar(&archive, script) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let out = dir.join("out");
+        let cancel = AtomicBool::new(false);
+        assert!(extract(&archive, &out, &cancel).is_err());
+        assert!(!out.join("link").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
