@@ -322,6 +322,14 @@ pub struct ExternalDrag {
 #[derive(Debug, Clone)]
 pub struct DragState {
     pub paths: Vec<PathBuf>,
+    /// Panel, z którego rozpoczęto przeciąganie.
+    pub pane: usize,
+    /// Po zwolnieniu bez przeciągania zaznacz tylko ten element.
+    ///
+    /// Zwykły klik na elemencie będącym częścią wielokrotnego zaznaczenia
+    /// zachowuje cały wybór (żeby dało się przeciągnąć wszystkie pozycje
+    /// razem); dopiero kliknięcie bez ruchu zawęża zaznaczenie do jednej pozycji.
+    pub collapse_to: Option<usize>,
     /// Punkt wciśnięcia (do progu rozpoczęcia przeciągania).
     pub start: Point,
     /// Czy przekroczono próg ruchu (dopiero wtedy rysujemy „ducha”).
@@ -332,6 +340,19 @@ pub struct DragState {
     pub target: Option<DropTarget>,
     /// Prostokąt podświetlenia celu.
     pub target_rect: Option<Rect>,
+}
+
+/// Rubber-band selection rectangle dragged over the empty area of a pane.
+#[derive(Debug, Clone)]
+pub struct Marquee {
+    /// Pane in which the drag started.
+    pub pane: usize,
+    pub start: Point,
+    pub current: Point,
+    /// Ctrl was held: keep the previous selection and add intersecting items.
+    pub additive: bool,
+    /// Selection present when the drag started (used with `additive`).
+    pub base: Vec<usize>,
 }
 
 impl Clone for Clipboard {
@@ -444,6 +465,8 @@ pub struct App {
     pub pending_properties: Option<PendingProperties>,
     /// Przeciąganie plików (portal wewnętrzny, nie Wayland DnD).
     pub drag: Option<DragState>,
+    /// Zaznaczanie prostokątem (przeciąganie po pustym miejscu panelu).
+    pub marquee: Option<Marquee>,
     /// Pliki, które trzeba przekazać kompozytorowi jako przeciąganie poza okno.
     pub pending_external_drag: Option<Vec<PathBuf>>,
     /// Przeciąganie z innej aplikacji (podświetlenie celu i upuszczenie).
@@ -453,6 +476,8 @@ pub struct App {
     pub text_clipboard: Option<String>,
     /// Prośba o odczyt systemowego schowka; wynik wróci jako `Event::Paste`.
     pub text_paste_requested: bool,
+    /// Prośba o odczyt selekcji pierwotnej (środkowy przycisk myszy).
+    pub primary_paste_requested: bool,
     /// Pole, do którego trafi wklejony tekst.
     pub text_paste_target: Option<TextPasteTarget>,
     pub last_click: Option<(usize, Instant)>,
@@ -538,11 +563,13 @@ impl App {
             tooltip: None,
             pending_properties: None,
             drag: None,
+            marquee: None,
             pending_external_drag: None,
             extern_drag: None,
             clipboard: None,
             text_clipboard: None,
             text_paste_requested: false,
+            primary_paste_requested: false,
             text_paste_target: None,
             last_click: None,
             last_mount_refresh: Instant::now() - Duration::from_secs(10),
@@ -759,6 +786,7 @@ impl App {
         if !path.is_dir() {
             return;
         }
+        self.marquee = None;
         if debug() {
             eprintln!("luna-files: navigate {}", path.display());
         }
@@ -1703,6 +1731,10 @@ pub fn run(title_key: &str, app_id: &str) -> Result<(), Box<dyn Error>> {
         if app.text_paste_requested {
             app.text_paste_requested = false;
             frame.paste_from_clipboard();
+        }
+        if app.primary_paste_requested {
+            app.primary_paste_requested = false;
+            frame.paste_from_primary();
         }
 
         // Przeciągnięcie poza okno: oddaj pliki kompozytorowi (Wayland DnD,

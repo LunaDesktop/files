@@ -22,7 +22,7 @@ use libluna_widgets::{
 };
 
 use crate::app::{
-    App, ContextMenu, DragState, DropTarget, EditState, ExternalDrag, HoverTip, MenuCmd,
+    App, ContextMenu, DragState, DropTarget, EditState, ExternalDrag, HoverTip, Marquee, MenuCmd,
     MenuTarget, Pane, SideAction, TextPasteTarget, SPLIT_GAP,
 };
 use crate::archive;
@@ -643,6 +643,43 @@ fn paint_panes(ctx: &mut PaintCtx, app: &App, lay: &Layout) {
             paint_preview(ctx, app, pane, prect);
         }
     }
+    paint_marquee(ctx, app, lay);
+}
+
+/// Draws the rubber-band selection rectangle over the pane where it started.
+fn paint_marquee(ctx: &mut PaintCtx, app: &App, lay: &Layout) {
+    let Some(marquee) = &app.marquee else {
+        return;
+    };
+    let Some(pane) = app.panes.get(marquee.pane) else {
+        return;
+    };
+    let theme = *ctx.theme;
+    let pr = pane_rects(app, lay, marquee.pane, &theme);
+    let rows = file_rows(pane, pr.items);
+    let rect = Rect::from_xywh(
+        marquee.start.x.min(marquee.current.x),
+        marquee.start.y.min(marquee.current.y),
+        (marquee.start.x - marquee.current.x).abs(),
+        (marquee.start.y - marquee.current.y).abs(),
+    );
+    let Some(rect) = rect.intersection(&rows) else {
+        return;
+    };
+    if rect.width() < 1.0 && rect.height() < 1.0 {
+        return;
+    }
+    ctx.scene.fill_rounded_rect(
+        rect,
+        theme.radius.small,
+        theme.colors.accent.scale_alpha(0.12),
+    );
+    ctx.scene.stroke_rounded_rect(
+        rect,
+        theme.radius.small,
+        1.0,
+        theme.colors.accent.scale_alpha(0.7),
+    );
 }
 
 fn paint_empty_state(ctx: &mut PaintCtx, app: &App, pane: &Pane, area: Rect, theme: &Theme) {
@@ -2043,6 +2080,9 @@ pub fn handle_events(
         match event {
             Event::PointerButton(pe) => match (pe.button, pe.state) {
                 (PointerButton::Left, ButtonState::Pressed) => {
+                    // Nowe wciśnięcie zawsze kończy ewentualny stary prostokąt
+                    // (np. gdy zwolnienie przycisku przyszło poza oknem).
+                    app.marquee = None;
                     on_left_press(app, pe.position, pe.modifiers, &lay, &ch, size, theme, text)
                 }
                 (PointerButton::Left, ButtonState::Released) => {
@@ -2052,6 +2092,12 @@ pub fn handle_events(
                     on_right_press(app, pe.position, &lay, size, theme, text)
                 }
                 (PointerButton::Middle, ButtonState::Pressed) => {
+                    // Środkowy przycisk w polu tekstowym wkleja selekcję
+                    // pierwotną; poza polem zachowuje dotychczasową akcję
+                    // (otwarcie katalogu w nowej zakładce).
+                    if on_middle_paste(app, pe.position, &ch) {
+                        continue;
+                    }
                     on_middle_press(app, pe.position, &lay, theme)
                 }
                 (PointerButton::Back, ButtonState::Pressed) => app.back(),
@@ -2092,6 +2138,11 @@ pub fn handle_events(
                     let bar = pane_scrollbar_viewport(rows, &pr, lay.panes[i], theme);
                     let hov = scrollbar_hover_at(bar, p, theme);
                     app.panes[i].scroll.set_hovered(hov);
+                }
+                // Zaznaczanie prostokątem przechwytuje ruch, dopóki przycisk jest wciśnięty.
+                if app.marquee.is_some() {
+                    update_marquee(app, p, &lay, theme);
+                    continue;
                 }
                 // Przeciąganie plików ma pierwszeństwo nad podświetleniami.
                 if let Some(drag) = &mut app.drag {
@@ -2234,6 +2285,7 @@ pub fn handle_events(
             }
             Event::PointerLeave => {
                 app.pointer = None;
+                app.marquee = None;
                 app.controls_hover = None;
                 app.tab_hover = None;
                 app.path_hover = None;
@@ -2274,6 +2326,10 @@ pub fn handle_events(
                 }
             }
             Event::Key(ke) if ke.state == ButtonState::Pressed => {
+                // Klawiatura przejmuje kontrolę: nie zostawiaj aktywnego
+                // zaznaczania prostokątem (inaczej kolejny ruch myszy nadpisałby
+                // np. wynik Ctrl+A).
+                app.marquee = None;
                 on_key(app, ke, &lay, &ch, size, theme, text)
             }
             Event::Paste(text) => paste_text_into(app, &text),
@@ -2496,8 +2552,20 @@ fn on_left_press(
         if rows.contains(p) {
             let index = hit_index(&app.panes[i], rows, p, theme);
             let Some(index) = index else {
-                app.panes[i].view.clear_selection();
+                let base = if mods.ctrl {
+                    app.panes[i].view.selected_indices().to_vec()
+                } else {
+                    app.panes[i].view.clear_selection();
+                    Vec::new()
+                };
                 app.panes[i].preview_cache = None;
+                app.marquee = Some(Marquee {
+                    pane: i,
+                    start: p,
+                    current: p,
+                    additive: mods.ctrl,
+                    base,
+                });
                 return;
             };
             let now = Instant::now();
@@ -2519,10 +2587,19 @@ fn on_left_press(
                 }
             } else {
                 app.last_click = Some((index, now));
+                let was_selected = app.panes[i].view.is_selected(index);
+                let multi = app.panes[i].view.selected_indices().len() > 1;
+                let mut collapse_to = None;
                 if mods.ctrl {
                     app.panes[i].view.toggle_selected(index);
                 } else if mods.shift {
                     app.panes[i].view.select_range(index);
+                } else if was_selected && multi {
+                    // Standardowe zachowanie menedżerów plików: klik na elemencie
+                    // już zaznaczonym w wielokrotnym wyborze nie zeruje zaznaczenia
+                    // od razu — można chwycić i przeciągnąć wszystkie zaznaczone
+                    // pozycje razem. Dopiero puszczenie bez ruchu zawęża wybór.
+                    collapse_to = Some(index);
                 } else {
                     app.panes[i].view.set_selected(Some(index));
                 }
@@ -2532,6 +2609,8 @@ fn on_left_press(
                 if !paths.is_empty() {
                     app.drag = Some(DragState {
                         paths,
+                        pane: i,
+                        collapse_to,
                         start: p,
                         active: false,
                         copy: mods.ctrl,
@@ -2557,6 +2636,12 @@ fn on_left_release(
     size: Size,
     theme: &Theme,
 ) {
+    if app.marquee.is_some() {
+        update_marquee(app, p, lay, theme);
+        app.marquee = None;
+        app.tooltip = None;
+        return;
+    }
     if app
         .panes
         .iter_mut()
@@ -2568,6 +2653,14 @@ fn on_left_release(
         return;
     };
     if !drag.active {
+        // Kliknięcie (bez przeciągnięcia) zaznaczonego elementu zawęża
+        // wielokrotny wybór do tej jednej pozycji.
+        if let Some(index) = drag.collapse_to {
+            if let Some(pane) = app.panes.get_mut(drag.pane) {
+                pane.view.set_selected(Some(index));
+                pane.preview_cache = None;
+            }
+        }
         return;
     }
     // Awaryjnie: puszczenie poza oknem bez wcześniejszego ruchu granicznego.
@@ -2717,6 +2810,7 @@ fn on_right_press(
     theme: &Theme,
     text: &dyn TextLayout,
 ) {
+    app.marquee = None;
     app.tooltip = None;
     app.drag = None;
     if let Some(context) = &app.context {
@@ -2782,6 +2876,82 @@ fn on_right_press(
         }
         return;
     }
+}
+
+/// Updates the rubber-band selection rectangle and selects every item it touches.
+fn update_marquee(app: &mut App, p: Point, lay: &Layout, theme: &Theme) {
+    let Some(marquee) = app.marquee.as_mut() else {
+        return;
+    };
+    marquee.current = p;
+    let (pane_index, start, additive) = (marquee.pane, marquee.start, marquee.additive);
+    let base = marquee.base.clone();
+    let Some(_) = app.panes.get(pane_index) else {
+        return;
+    };
+    let pr = pane_rects(app, lay, pane_index, theme);
+    let rows = file_rows(&app.panes[pane_index], pr.items);
+    let pane = &mut app.panes[pane_index];
+
+    // Auto-scroll when dragging near the top/bottom edge of the list.
+    let step = theme.metrics.itemview.row_h * 0.75;
+    let edge = 24.0;
+    let max = pane.view.max_scroll(rows, theme);
+    let current = pane.view.scroll();
+    let target = if p.y < rows.y() + edge {
+        (current - step).max(0.0)
+    } else if p.y > rows.bottom() - edge {
+        (current + step).min(max)
+    } else {
+        current
+    };
+    if (target - current).abs() > f64::EPSILON {
+        pane.view.set_scroll(target);
+        pane.scroll.set_offset(target, rows);
+    }
+
+    if (p.x - start.x).abs() < 2.0 && (p.y - start.y).abs() < 2.0 {
+        return;
+    }
+    let rect = Rect::from_xywh(
+        start.x.min(p.x),
+        start.y.min(p.y),
+        (start.x - p.x).abs(),
+        (start.y - p.y).abs(),
+    );
+    let Some(rect) = rect.intersection(&rows) else {
+        pane.view.set_selection(base);
+        pane.preview_cache = None;
+        return;
+    };
+    let mut selected = if additive { base } else { Vec::new() };
+    for index in 0..pane.view.len() {
+        let slot = pane.view.slot_rect(rows, index, theme);
+        if slot.intersects(&rect) {
+            selected.push(index);
+        }
+    }
+    selected.sort_unstable();
+    selected.dedup();
+    if pane.view.selected_indices() != selected.as_slice() {
+        pane.view.set_selection(selected);
+        pane.preview_cache = None;
+    }
+}
+
+/// Middle click inside an active text field pastes the primary selection.
+fn on_middle_paste(app: &mut App, p: Point, ch: &Chrome) -> bool {
+    if app.pane().edit.is_some() {
+        app.text_paste_target = Some(TextPasteTarget::Edit);
+        app.primary_paste_requested = true;
+        return true;
+    }
+    if app.pane().search_active && app.pane().search.is_focused() && ch.search.contains(p) {
+        app.text_paste_target = Some(TextPasteTarget::Search);
+        app.primary_paste_requested = true;
+        return true;
+    }
+    false
 }
 
 /// Środkowy przycisk myszy: otwiera folder (albo miejsce z panelu bocznego)
@@ -4308,6 +4478,8 @@ mod tests {
         let path = std::env::temp_dir().join("przenies.txt");
         app.drag = Some(DragState {
             paths: vec![path.clone()],
+            pane: 0,
+            collapse_to: None,
             start: Point::new(10.0, 10.0),
             active: true,
             copy: false,
@@ -4333,6 +4505,8 @@ mod tests {
         let path = std::env::temp_dir().join("poza-oknem.txt");
         app.drag = Some(DragState {
             paths: vec![path.clone()],
+            pane: 0,
+            collapse_to: None,
             start: Point::new(10.0, 10.0),
             active: true,
             copy: false,
@@ -4415,6 +4589,152 @@ mod tests {
             app.drain_ops();
         }
         assert!(target.exists(), "plik powinien zostać przeniesiony");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dragging_multi_selection_moves_all_selected_items() {
+        let root =
+            std::env::temp_dir().join(format!("luna-files-drag-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("cel")).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let mut app = App::new(root.clone());
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let size = Size::new(1120.0, 720.0);
+        let lay = layout(&app, size, &theme, &text);
+        let pr = pane_rects(&app, &lay, 0, &theme);
+        let rows = file_rows(&app.panes[0], pr.items);
+        let entries = app.panes[0].dir.visible_entries();
+        let index_of = |name: &str| entries.iter().position(|e| e.name == name).unwrap();
+        let pos_of = |name: &str| {
+            app.panes[0]
+                .view
+                .slot_rect(rows, index_of(name), &theme)
+                .center()
+        };
+        let a_pos = pos_of("a.txt");
+        let b_pos = pos_of("b.txt");
+        let cel_pos = pos_of("cel");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let none = Modifiers::default();
+        let button = |position, state, modifiers| {
+            Event::PointerButton(libluna_core::PointerEvent {
+                position,
+                button: PointerButton::Left,
+                state,
+                modifiers,
+            })
+        };
+
+        // Ctrl+klik zaznacza dwa pliki (a.txt i b.txt).
+        handle_events(
+            &mut app,
+            &[
+                button(a_pos, ButtonState::Pressed, ctrl),
+                button(a_pos, ButtonState::Released, ctrl),
+                button(b_pos, ButtonState::Pressed, ctrl),
+                button(b_pos, ButtonState::Released, ctrl),
+            ],
+            size,
+            &theme,
+            &text,
+        );
+        assert_eq!(app.panes[0].view.selected_indices().len(), 2);
+
+        // Zwykły klik na już zaznaczonym pliku + ruch + upuszczenie na folder:
+        // cały wielokrotny wybór powinien zostać przeniesiony razem.
+        handle_events(
+            &mut app,
+            &[
+                button(a_pos, ButtonState::Pressed, none),
+                Event::PointerMotion {
+                    position: Point::new(a_pos.x + 12.0, a_pos.y + 6.0),
+                    modifiers: none,
+                },
+                Event::PointerMotion {
+                    position: cel_pos,
+                    modifiers: none,
+                },
+                button(cel_pos, ButtonState::Released, none),
+            ],
+            size,
+            &theme,
+            &text,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !(root.join("cel/a.txt").exists() && root.join("cel/b.txt").exists())
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            app.drain_ops();
+        }
+        assert!(root.join("cel/a.txt").exists(), "a.txt powinien być w cel");
+        assert!(root.join("cel/b.txt").exists(), "b.txt powinien być w cel");
+        assert!(!root.join("a.txt").exists() && !root.join("b.txt").exists());
+        assert!(root.join("c.txt").exists(), "niezaznaczony c.txt zostaje");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plain_click_on_multi_selection_collapses_after_release() {
+        let root =
+            std::env::temp_dir().join(format!("luna-files-click-collapse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        std::fs::write(root.join("b.txt"), b"x").unwrap();
+        let mut app = App::new(root.clone());
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let size = Size::new(1120.0, 720.0);
+        let lay = layout(&app, size, &theme, &text);
+        let pr = pane_rects(&app, &lay, 0, &theme);
+        let rows = file_rows(&app.panes[0], pr.items);
+        let entries = app.panes[0].dir.visible_entries();
+        let a_index = entries.iter().position(|e| e.name == "a.txt").unwrap();
+        let b_index = entries.iter().position(|e| e.name == "b.txt").unwrap();
+        let a_pos = app.panes[0].view.slot_rect(rows, a_index, &theme).center();
+        let b_pos = app.panes[0].view.slot_rect(rows, b_index, &theme).center();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let none = Modifiers::default();
+        let button = |position, state, modifiers| {
+            Event::PointerButton(libluna_core::PointerEvent {
+                position,
+                button: PointerButton::Left,
+                state,
+                modifiers,
+            })
+        };
+        handle_events(
+            &mut app,
+            &[
+                button(a_pos, ButtonState::Pressed, ctrl),
+                button(a_pos, ButtonState::Released, ctrl),
+                button(b_pos, ButtonState::Pressed, ctrl),
+                button(b_pos, ButtonState::Released, ctrl),
+                button(a_pos, ButtonState::Pressed, none),
+                button(a_pos, ButtonState::Released, none),
+            ],
+            size,
+            &theme,
+            &text,
+        );
+        assert_eq!(
+            app.panes[0].view.selected_indices(),
+            &[a_index],
+            "kliknięcie bez przeciągania zawęża zaznaczenie do jednej pozycji"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4608,6 +4928,167 @@ mod tests {
             &text,
         );
         assert_eq!(app.open_with.as_ref().unwrap().selected, Some(1));
+    }
+
+    #[test]
+    fn rubber_band_selects_items_intersecting_the_rectangle() {
+        let root = std::env::temp_dir().join(format!("luna-files-marquee-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let mut app = App::new(root.clone());
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let size = Size::new(1120.0, 720.0);
+        let lay = layout(&app, size, &theme, &text);
+        let pr = pane_rects(&app, &lay, 0, &theme);
+        let rows = file_rows(&app.panes[0], pr.items);
+        let count = app.panes[0].view.len();
+        assert_eq!(count, 4);
+        let row_h = theme.metrics.itemview.row_h;
+        // Start below the last row (empty pane background), drag up to the
+        // centre of the third item.
+        let start = Point::new(rows.x() + 40.0, rows.y() + count as f64 * row_h + 12.0);
+        let third_center = app.panes[0].view.slot_rect(rows, 2, &theme).center();
+        let end = Point::new(rows.right() - 20.0, third_center.y);
+        let none = Modifiers::default();
+        let button = |position, state| {
+            Event::PointerButton(libluna_core::PointerEvent {
+                position,
+                button: PointerButton::Left,
+                state,
+                modifiers: none,
+            })
+        };
+        handle_events(
+            &mut app,
+            &[
+                button(start, ButtonState::Pressed),
+                Event::PointerMotion {
+                    position: end,
+                    modifiers: none,
+                },
+                button(end, ButtonState::Released),
+            ],
+            size,
+            &theme,
+            &text,
+        );
+        assert_eq!(app.panes[0].view.selected_indices(), &[2, 3]);
+        assert!(app.marquee.is_none());
+
+        // A plain click on empty background clears the selection.
+        handle_events(
+            &mut app,
+            &[
+                button(start, ButtonState::Pressed),
+                button(start, ButtonState::Released),
+            ],
+            size,
+            &theme,
+            &text,
+        );
+        assert!(app.panes[0].view.selected_indices().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_and_survives_pointer_motion() {
+        let root = std::env::temp_dir().join(format!("luna-files-ctrl-a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let mut app = App::new(root.clone());
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let size = Size::new(1120.0, 720.0);
+        let keys = libluna_core::Modifiers {
+            ctrl: true,
+            ..libluna_core::Modifiers::default()
+        };
+        handle_events(
+            &mut app,
+            &[
+                Event::Key(KeyEvent {
+                    keysym: 0x61,
+                    keycode: 0,
+                    text: None,
+                    state: ButtonState::Pressed,
+                    modifiers: keys,
+                    repeat: false,
+                }),
+                Event::PointerMotion {
+                    position: Point::new(100.0, 300.0),
+                    modifiers: libluna_core::Modifiers::default(),
+                },
+            ],
+            size,
+            &theme,
+            &text,
+        );
+        assert_eq!(app.panes[0].view.selected_indices().len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pointer_leave_cancels_marquee_so_ctrl_a_stays_selected() {
+        let root =
+            std::env::temp_dir().join(format!("luna-files-ctrl-a-marquee-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let mut app = App::new(root.clone());
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let size = Size::new(1120.0, 720.0);
+        let lay = layout(&app, size, &theme, &text);
+        let pr = pane_rects(&app, &lay, 0, &theme);
+        let rows = file_rows(&app.panes[0], pr.items);
+        let empty = Point::new(
+            rows.x() + 30.0,
+            rows.y() + 2.0 * theme.metrics.itemview.row_h + 16.0,
+        );
+        let none = libluna_core::Modifiers::default();
+        let ctrl = libluna_core::Modifiers {
+            ctrl: true,
+            ..libluna_core::Modifiers::default()
+        };
+        handle_events(
+            &mut app,
+            &[
+                Event::PointerButton(libluna_core::PointerEvent {
+                    position: empty,
+                    button: PointerButton::Left,
+                    state: ButtonState::Pressed,
+                    modifiers: none,
+                }),
+                Event::PointerLeave,
+                Event::Key(KeyEvent {
+                    keysym: 0x61,
+                    keycode: 0,
+                    text: None,
+                    state: ButtonState::Pressed,
+                    modifiers: ctrl,
+                    repeat: false,
+                }),
+                Event::PointerMotion {
+                    position: Point::new(120.0, 320.0),
+                    modifiers: none,
+                },
+            ],
+            size,
+            &theme,
+            &text,
+        );
+        assert!(app.marquee.is_none());
+        assert_eq!(app.panes[0].view.selected_indices().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
